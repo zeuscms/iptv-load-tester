@@ -14,11 +14,38 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
+const (
+	maxPlaylistBytes = 2 * 1024 * 1024
+	maxSeenSegments  = 256
+)
+
+var (
+	errPlaylistTooLarge = errors.New("playlist_too_large")
+	errEmptySegment     = errors.New("empty_segment")
+	errTooManyRedirects = errors.New("too_many_redirects")
+)
+
+type hlsByteRange struct {
+	Start int64
+	End   int64
+}
+
+type hlsSegment struct {
+	URL       string
+	Key       string
+	ByteRange *hlsByteRange
+}
+
 // LoadURLs parses either a comma-separated URL list or an @file path (one URL per line).
 func LoadURLs(spec string, limit int) ([]string, error) {
+	if limit < 0 {
+		return nil, errors.New("limit cannot be negative")
+	}
+
 	var raw []string
 
 	if strings.HasPrefix(spec, "@") {
@@ -28,6 +55,7 @@ func LoadURLs(spec string, limit int) ([]string, error) {
 			return nil, fmt.Errorf("read urls file %s: %w", path, err)
 		}
 		scanner := bufio.NewScanner(strings.NewReader(string(data)))
+		scanner.Buffer(make([]byte, 64*1024), 512*1024)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if line == "" || strings.HasPrefix(line, "#") {
@@ -49,7 +77,8 @@ func LoadURLs(spec string, limit int) ([]string, error) {
 	var urls []string
 	for _, u := range raw {
 		parsed, err := url.Parse(u)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		scheme := strings.ToLower(parsed.Scheme)
+		if err != nil || (scheme != "http" && scheme != "https") || parsed.Hostname() == "" {
 			return nil, fmt.Errorf("invalid stream url: %q", u)
 		}
 		urls = append(urls, u)
@@ -67,13 +96,25 @@ func LoadURLs(spec string, limit int) ([]string, error) {
 
 // Run executes the configured load test until the test deadline or ctx cancellation.
 func Run(ctx context.Context, cfg Config) Summary {
-	if cfg.Timeout <= 0 {
+	if err := cfg.Validate(); err != nil {
+		return Summary{
+			Mode:        cfg.Mode,
+			URLs:        len(cfg.URLs),
+			Aborted:     true,
+			AbortReason: err.Error(),
+		}
+	}
+
+	if cfg.Timeout == 0 {
 		cfg.Timeout = 15 * time.Second
 	}
-	if cfg.Duration <= 0 {
+	if cfg.StallTimeout == 0 {
+		cfg.StallTimeout = cfg.Timeout
+	}
+	if cfg.Duration == 0 {
 		cfg.Duration = 30 * time.Second
 	}
-	if cfg.MaxRedirects <= 0 {
+	if cfg.MaxRedirects == 0 {
 		cfg.MaxRedirects = 5
 	}
 	if cfg.UserAgent == "" {
@@ -90,6 +131,7 @@ func Run(ctx context.Context, cfg Config) Summary {
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: cfg.Insecure}, //nolint:gosec // explicit opt-in for staging/self-signed nodes
+		TLSHandshakeTimeout:   cfg.Timeout,
 		MaxIdleConns:          max(cfg.Viewers, 64),
 		MaxIdleConnsPerHost:   max(cfg.Viewers, 64),
 		IdleConnTimeout:       60 * time.Second,
@@ -112,53 +154,73 @@ func Run(ctx context.Context, cfg Config) Summary {
 
 	results := make([]ViewerResult, cfg.Viewers)
 	var wg sync.WaitGroup
-
-	var rampStep time.Duration
-	if cfg.Ramp > 0 && cfg.Viewers > 1 {
-		rampStep = cfg.Ramp / time.Duration(cfg.Viewers)
-	}
+	started := 0
 
 	for i := 0; i < cfg.Viewers; i++ {
-		if i > 0 && rampStep > 0 {
-			timer := time.NewTimer(rampStep)
-			select {
-			case <-runCtx.Done():
-				timer.Stop()
-				results = results[:i]
-				goto wait
-			case <-timer.C:
+		if i > 0 && cfg.Ramp > 0 && cfg.Viewers > 1 {
+			scheduled := wallStart.Add(time.Duration(float64(cfg.Ramp) * float64(i) / float64(cfg.Viewers)))
+			if wait := time.Until(scheduled); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-runCtx.Done():
+					timer.Stop()
+					goto wait
+				case <-timer.C:
+				}
 			}
 		}
 
+		if runCtx.Err() != nil {
+			goto wait
+		}
+
 		target := cfg.URLs[i%len(cfg.URLs)]
+		idx := i
+		started++
 		wg.Add(1)
-		go func(idx int, streamURL string) {
+		go func(slot int, streamURL string) {
 			defer wg.Done()
-			results[idx] = runViewer(runCtx, client, cfg, streamURL, deadline)
-		}(i, target)
+			results[slot] = runViewer(ctx, runCtx, client, cfg, streamURL, deadline)
+		}(idx, target)
 	}
 
 wait:
 	wg.Wait()
-	return Summarize(cfg, results, time.Since(wallStart))
+	summary := Summarize(cfg, results[:started], time.Since(wallStart))
+	if ctx.Err() != nil {
+		summary.Aborted = true
+		summary.AbortReason = classifyErr(ctx.Err())
+	} else if started < cfg.Viewers {
+		summary.Aborted = true
+		summary.AbortReason = "ramp_deadline_exceeded"
+	}
+	return summary
 }
 
-func runViewer(ctx context.Context, client *http.Client, cfg Config, target string, deadline time.Time) ViewerResult {
+func runViewer(parentCtx, runCtx context.Context, client *http.Client, cfg Config, target string, deadline time.Time) ViewerResult {
 	start := time.Now()
 	res := ViewerResult{URL: target, Mode: cfg.Mode}
 
-	resp, finalURL, hops, redirectDur, streamReqStart, err := openWithRedirects(ctx, client, cfg, target)
+	// Per-viewer cancelable context so TS stall watchdog can abort blocked reads.
+	viewerCtx, viewerCancel := context.WithCancel(runCtx)
+	defer viewerCancel()
+
+	resp, finalURL, hops, redirectDur, streamReqStart, headerAt, err := openWithRedirects(viewerCtx, client, cfg, target, target)
+	res.Redirects = hops
+	res.RedirectDuration = redirectDur
 	if err != nil {
-		res.Error = classifyErr(err)
+		if parentCtx.Err() != nil {
+			res.Canceled = true
+			res.Error = "canceled"
+		} else {
+			res.Error = classifyErr(err)
+		}
 		res.Elapsed = time.Since(start)
 		return res
 	}
-	res.Redirects = hops
-	res.RedirectDuration = redirectDur
 	res.StatusCode = resp.StatusCode
 
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 		res.Error = statusBucket(resp.StatusCode)
 		res.Elapsed = time.Since(start)
@@ -176,72 +238,97 @@ func runViewer(ctx context.Context, client *http.Client, cfg Config, target stri
 	res.Mode = detected
 
 	if detected == ModeHLS {
-		return runHLSViewer(ctx, client, cfg, resp, finalURL, start, streamReqStart, deadline, res)
+		return runHLSViewer(parentCtx, viewerCtx, client, cfg, resp, target, finalURL, start, streamReqStart, headerAt, deadline, res)
 	}
 
-	return runTSViewer(ctx, resp, start, streamReqStart, deadline, res)
+	return runTSViewer(parentCtx, runCtx, viewerCancel, resp, cfg.StallTimeout, start, streamReqStart, res)
 }
 
-func runTSViewer(ctx context.Context, resp *http.Response, start, streamReqStart, deadline time.Time, res ViewerResult) ViewerResult {
+func runTSViewer(parentCtx, runCtx context.Context, cancelReq context.CancelFunc, resp *http.Response, stallTimeout time.Duration, start, streamReqStart time.Time, res ViewerResult) ViewerResult {
 	defer resp.Body.Close()
 
-	buf := make([]byte, 64*1024)
-	n, err := resp.Body.Read(buf)
-	if n > 0 {
-		now := time.Now()
-		res.TTFB = now.Sub(start)
-		res.StreamTTFB = now.Sub(streamReqStart)
-		res.BytesRead += int64(n)
-	}
-	if err != nil {
-		res.Elapsed = time.Since(start)
-		if errors.Is(err, io.EOF) {
-			if time.Now().Add(time.Second).Before(deadline) && ctx.Err() == nil {
-				res.ClosedEarly = true
-				return res
+	var stalled atomic.Bool
+	var stallTimer *time.Timer
+	if stallTimeout > 0 {
+		stallTimer = time.AfterFunc(stallTimeout, func() {
+			if runCtx.Err() == nil {
+				stalled.Store(true)
+				cancelReq()
+				_ = resp.Body.Close()
 			}
-			res.OK = res.BytesRead > 0
-			return res
-		}
-		if ctx.Err() != nil && res.BytesRead > 0 {
-			res.OK = true
-			return res
-		}
-		res.Error = classifyErr(err)
-		return res
+		})
+		defer stallTimer.Stop()
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			res.OK = true
-			res.Elapsed = time.Since(start)
-			return res
-		default:
+	resetStall := func() {
+		if stallTimer != nil {
+			stallTimer.Reset(stallTimeout)
 		}
+	}
 
+	buf := make([]byte, 64*1024)
+	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
+			if res.BytesRead == 0 {
+				now := time.Now()
+				res.TTFB = now.Sub(start)
+				res.StreamTTFB = now.Sub(streamReqStart)
+			}
 			res.BytesRead += int64(n)
+			resetStall()
 		}
+
 		if err != nil {
 			res.Elapsed = time.Since(start)
-			if ctx.Err() != nil || !time.Now().Add(time.Second).Before(deadline) {
-				res.OK = true
+			if stalled.Load() {
+				res.Error = "stream_stalled"
+				return res
+			}
+			if parentCtx.Err() != nil {
+				res.Canceled = true
+				res.Error = "canceled"
+				return res
+			}
+			if runCtx.Err() == context.DeadlineExceeded {
+				if res.BytesRead > 0 {
+					res.OK = true
+				} else {
+					res.Error = "no_media"
+				}
 				return res
 			}
 			if errors.Is(err, io.EOF) {
 				res.ClosedEarly = true
+				res.Error = "closed_early"
 				return res
 			}
 			res.Error = classifyErr(err)
 			return res
 		}
+
+		if runCtx.Err() != nil {
+			res.Elapsed = time.Since(start)
+			if parentCtx.Err() != nil {
+				res.Canceled = true
+				res.Error = "canceled"
+				return res
+			}
+			res.OK = res.BytesRead > 0
+			if !res.OK {
+				res.Error = "no_media"
+			}
+			return res
+		}
 	}
 }
 
-func runHLSViewer(ctx context.Context, client *http.Client, cfg Config, firstResp *http.Response, playlistURL string, start, streamReqStart, deadline time.Time, res ViewerResult) ViewerResult {
-	bodyBytes, err := io.ReadAll(io.LimitReader(firstResp.Body, 2*1024*1024))
+func runHLSViewer(parentCtx, runCtx context.Context, client *http.Client, cfg Config, firstResp *http.Response, originURL, playlistURL string, start, streamReqStart, headerAt, deadline time.Time, res ViewerResult) ViewerResult {
+	// Record playlist response-header TTFB before draining the full body.
+	res.TTFB = headerAt.Sub(start)
+	res.StreamTTFB = headerAt.Sub(streamReqStart)
+
+	bodyBytes, err := readLimitedBody(firstResp.Body, maxPlaylistBytes)
 	firstResp.Body.Close()
 	if err != nil {
 		res.Error = classifyErr(err)
@@ -249,54 +336,79 @@ func runHLSViewer(ctx context.Context, client *http.Client, cfg Config, firstRes
 		return res
 	}
 	res.BytesRead += int64(len(bodyBytes))
-	now := time.Now()
-	res.TTFB = now.Sub(start)
-	res.StreamTTFB = now.Sub(streamReqStart)
 
 	mediaURL := playlistURL
 	playlistText := string(bodyBytes)
 
-	// If master playlist, pick the first variant stream URI.
-	if variant, ok := parseMasterVariant(mediaURL, playlistText); ok {
-		mediaURL = variant
-		bodyBytes, err = fetchSmall(ctx, client, cfg, mediaURL)
-		if err != nil {
-			res.Error = classifyErr(err)
-			res.Elapsed = time.Since(start)
-			return res
+	// If master playlist, pick the first variant stream URI and preserve its final redirected URL.
+	if variant, ok, parseErr := parseMasterVariant(mediaURL, playlistText); parseErr != nil {
+		res.Error = "invalid_playlist"
+		res.Elapsed = time.Since(start)
+		return res
+	} else if ok {
+		bodyBytes, effectiveURL, fetchErr := fetchSmall(runCtx, client, cfg, originURL, variant)
+		if fetchErr != nil {
+			return finalizeHLSErr(parentCtx, runCtx, start, res, fetchErr)
 		}
+		mediaURL = effectiveURL
 		res.BytesRead += int64(len(bodyBytes))
 		playlistText = string(bodyBytes)
 	}
 
-	seen := make(map[string]struct{}, 32)
-	for {
-		segments, targetDur, isEndlist := parseMediaPlaylist(mediaURL, playlistText)
-		fetchedThisRound := 0
+	seen := newBoundedSet(maxSeenSegments)
+	lastProgressAt := time.Now()
+	var mapFetched string
 
-		for _, segURL := range segments {
-			if _, ok := seen[segURL]; ok {
+	for {
+		segments, mapURL, targetDur, isEndlist, parseErr := parseMediaPlaylist(mediaURL, playlistText)
+		if parseErr != nil {
+			res.Error = "invalid_playlist"
+			res.Elapsed = time.Since(start)
+			return res
+		}
+
+		if mapURL != "" && mapURL != mapFetched {
+			mapBytes, fetchErr := fetchSegment(runCtx, client, cfg, originURL, hlsSegment{URL: mapURL})
+			res.BytesRead += mapBytes
+			if fetchErr != nil {
+				return finalizeHLSErr(parentCtx, runCtx, start, res, fetchErr)
+			}
+			mapFetched = mapURL
+		}
+
+		fetchedThisRound := 0
+		for _, seg := range segments {
+			if seen.Has(seg.Key) {
 				continue
 			}
-			seen[segURL] = struct{}{}
+			seen.Add(seg.Key)
 
-			segBytes, err := fetchSegment(ctx, client, cfg, segURL)
-			if err != nil {
-				if ctx.Err() != nil && res.SegmentsFetched > 0 {
-					res.OK = true
-					res.Elapsed = time.Since(start)
-					return res
-				}
-				res.Error = classifyErr(err)
+			segBytes, fetchErr := fetchSegment(runCtx, client, cfg, originURL, seg)
+			res.BytesRead += segBytes
+			if fetchErr != nil {
+				return finalizeHLSErr(parentCtx, runCtx, start, res, fetchErr)
+			}
+			if segBytes == 0 {
+				res.Error = "empty_segment"
 				res.Elapsed = time.Since(start)
 				return res
 			}
-			res.BytesRead += segBytes
+
 			res.SegmentsFetched++
 			fetchedThisRound++
+			lastProgressAt = time.Now()
 
-			if ctx.Err() != nil || !time.Now().Before(deadline) {
+			if parentCtx.Err() != nil {
+				res.Canceled = true
+				res.Error = "canceled"
+				res.Elapsed = time.Since(start)
+				return res
+			}
+			if runCtx.Err() == context.DeadlineExceeded || !time.Now().Before(deadline) {
 				res.OK = res.SegmentsFetched > 0
+				if !res.OK {
+					res.Error = "no_media"
+				}
 				res.Elapsed = time.Since(start)
 				return res
 			}
@@ -304,123 +416,267 @@ func runHLSViewer(ctx context.Context, client *http.Client, cfg Config, firstRes
 
 		if isEndlist {
 			res.OK = res.SegmentsFetched > 0
+			if !res.OK {
+				res.Error = "no_media"
+			}
 			res.Elapsed = time.Since(start)
 			return res
 		}
 
-		waitFor := targetDur / 2
+		if fetchedThisRound == 0 && cfg.StallTimeout > 0 && time.Since(lastProgressAt) >= cfg.StallTimeout {
+			res.Error = "playlist_stalled"
+			res.Elapsed = time.Since(start)
+			return res
+		}
+
+		// RFC 8216 §6.3.4: wait targetDuration when playlist changed, half when unchanged.
+		waitFor := targetDur
+		if fetchedThisRound == 0 {
+			waitFor = targetDur / 2
+		}
 		if waitFor < 500*time.Millisecond {
 			waitFor = 500 * time.Millisecond
 		}
-		if fetchedThisRound > 0 && waitFor > 2*time.Second {
-			waitFor = 2 * time.Second
+		if cfg.StallTimeout > 0 && waitFor > cfg.StallTimeout/2 {
+			half := cfg.StallTimeout / 2
+			if half >= 100*time.Millisecond {
+				waitFor = half
+			}
 		}
 
 		timer := time.NewTimer(waitFor)
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			timer.Stop()
-			res.OK = res.SegmentsFetched > 0
 			res.Elapsed = time.Since(start)
+			if parentCtx.Err() != nil {
+				res.Canceled = true
+				res.Error = "canceled"
+				return res
+			}
+			if res.SegmentsFetched > 0 && (cfg.StallTimeout <= 0 || time.Since(lastProgressAt) < cfg.StallTimeout) {
+				res.OK = true
+			} else if res.SegmentsFetched > 0 {
+				res.Error = "playlist_stalled"
+			} else {
+				res.Error = "no_media"
+			}
 			return res
 		case <-timer.C:
 		}
 
-		bodyBytes, err = fetchSmall(ctx, client, cfg, mediaURL)
-		if err != nil {
-			if ctx.Err() != nil && res.SegmentsFetched > 0 {
-				res.OK = true
-				res.Elapsed = time.Since(start)
-				return res
-			}
-			res.Error = classifyErr(err)
-			res.Elapsed = time.Since(start)
-			return res
+		bodyBytes, effectiveURL, fetchErr := fetchSmall(runCtx, client, cfg, originURL, mediaURL)
+		if fetchErr != nil {
+			return finalizeHLSErr(parentCtx, runCtx, start, res, fetchErr)
 		}
+		mediaURL = effectiveURL
 		res.BytesRead += int64(len(bodyBytes))
 		playlistText = string(bodyBytes)
 	}
 }
 
-func openWithRedirects(ctx context.Context, client *http.Client, cfg Config, target string) (*http.Response, string, int, time.Duration, time.Time, error) {
+func finalizeHLSErr(parentCtx, runCtx context.Context, start time.Time, res ViewerResult, err error) ViewerResult {
+	res.Elapsed = time.Since(start)
+	if parentCtx.Err() != nil {
+		res.Canceled = true
+		res.Error = "canceled"
+		return res
+	}
+	if runCtx.Err() == context.DeadlineExceeded && res.SegmentsFetched > 0 {
+		res.OK = true
+		return res
+	}
+	res.Error = classifyErr(err)
+	return res
+}
+
+func openWithRedirects(ctx context.Context, client *http.Client, cfg Config, originURL, target string) (*http.Response, string, int, time.Duration, time.Time, time.Time, error) {
 	current := target
 	start := time.Now()
 	var redirectDur time.Duration
 
 	for hop := 0; hop <= cfg.MaxRedirects; hop++ {
 		reqStart := time.Now()
-		req, err := newRequest(ctx, cfg, current)
+		req, err := newRequest(ctx, cfg, originURL, current)
 		if err != nil {
-			return nil, current, hop, redirectDur, reqStart, err
+			return nil, current, hop, redirectDur, reqStart, time.Time{}, err
 		}
 
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, current, hop, redirectDur, reqStart, err
+			return nil, current, hop, redirectDur, reqStart, time.Time{}, err
 		}
+		headerAt := time.Now()
 
 		if resp.StatusCode == http.StatusMovedPermanently ||
 			resp.StatusCode == http.StatusFound ||
+			resp.StatusCode == http.StatusSeeOther ||
 			resp.StatusCode == http.StatusTemporaryRedirect ||
 			resp.StatusCode == http.StatusPermanentRedirect {
 			loc := resp.Header.Get("Location")
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
 
 			if loc == "" {
-				return nil, current, hop, redirectDur, reqStart, errors.New("redirect missing Location header")
+				return nil, current, hop, redirectDur, reqStart, headerAt, errors.New("redirect missing Location header")
 			}
 			nextURL, err := resolveURL(current, loc)
 			if err != nil {
-				return nil, current, hop, redirectDur, reqStart, err
+				return nil, current, hop, redirectDur, reqStart, headerAt, err
 			}
 			redirectDur = time.Since(start)
 			current = nextURL
 			continue
 		}
 
-		return resp, current, hop, redirectDur, reqStart, nil
+		return resp, current, hop, redirectDur, reqStart, headerAt, nil
 	}
 
-	return nil, current, cfg.MaxRedirects, redirectDur, time.Now(), errors.New("too_many_redirects")
+	return nil, current, cfg.MaxRedirects, redirectDur, time.Now(), time.Time{}, errTooManyRedirects
 }
 
-func fetchSmall(ctx context.Context, client *http.Client, cfg Config, target string) ([]byte, error) {
-	resp, _, _, _, _, err := openWithRedirects(ctx, client, cfg, target)
+func fetchSmall(ctx context.Context, client *http.Client, cfg Config, originURL, target string) ([]byte, string, error) {
+	resp, finalURL, _, _, _, _, err := openWithRedirects(ctx, client, cfg, originURL, target)
+	if err != nil {
+		return nil, target, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, finalURL, fmt.Errorf("http_%d", resp.StatusCode)
+	}
+	data, err := readLimitedBody(resp.Body, maxPlaylistBytes)
+	return data, finalURL, err
+}
+
+func fetchSegment(ctx context.Context, client *http.Client, cfg Config, originURL string, seg hlsSegment) (int64, error) {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if cfg.StallTimeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, cfg.StallTimeout)
+		defer cancel()
+	}
+
+	current := seg.URL
+	for hop := 0; hop <= cfg.MaxRedirects; hop++ {
+		req, err := newRequest(reqCtx, cfg, originURL, current)
+		if err != nil {
+			return 0, err
+		}
+		if seg.ByteRange != nil {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.ByteRange.Start, seg.ByteRange.End))
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+
+		if resp.StatusCode == http.StatusMovedPermanently ||
+			resp.StatusCode == http.StatusFound ||
+			resp.StatusCode == http.StatusSeeOther ||
+			resp.StatusCode == http.StatusTemporaryRedirect ||
+			resp.StatusCode == http.StatusPermanentRedirect {
+			loc := resp.Header.Get("Location")
+			resp.Body.Close()
+			if loc == "" {
+				return 0, errors.New("redirect missing Location header")
+			}
+			nextURL, err := resolveURL(current, loc)
+			if err != nil {
+				return 0, err
+			}
+			current = nextURL
+			continue
+		}
+
+		defer resp.Body.Close()
+		okStatus := resp.StatusCode == http.StatusOK || (seg.ByteRange != nil && resp.StatusCode == http.StatusPartialContent)
+		if !okStatus {
+			return 0, fmt.Errorf("http_%d", resp.StatusCode)
+		}
+
+		n, copyErr := io.Copy(io.Discard, resp.Body)
+		if copyErr != nil {
+			return n, copyErr
+		}
+		if n == 0 {
+			return 0, errEmptySegment
+		}
+		return n, nil
+	}
+
+	return 0, errTooManyRedirects
+}
+
+func readLimitedBody(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("http_%d", resp.StatusCode)
+	if int64(len(data)) > limit {
+		return nil, errPlaylistTooLarge
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	return data, nil
 }
 
-func fetchSegment(ctx context.Context, client *http.Client, cfg Config, target string) (int64, error) {
-	resp, _, _, _, _, err := openWithRedirects(ctx, client, cfg, target)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return 0, fmt.Errorf("http_%d", resp.StatusCode)
-	}
-	return io.Copy(io.Discard, resp.Body)
-}
-
-func newRequest(ctx context.Context, cfg Config, target string) (*http.Request, error) {
+func newRequest(ctx context.Context, cfg Config, originURL, target string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", cfg.UserAgent)
+
+	sameOrig, downgrade := compareOrigins(originURL, target)
 	for k, v := range cfg.Headers {
+		if isSensitiveHeader(k) {
+			if downgrade {
+				continue
+			}
+			if !sameOrig && !cfg.ForwardHeadersCrossOrigin {
+				continue
+			}
+		}
 		req.Header.Set(k, v)
 	}
 	return req, nil
+}
+
+func isSensitiveHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token", "x-access-token", "api-key":
+		return true
+	default:
+		return false
+	}
+}
+
+func compareOrigins(originRaw, targetRaw string) (sameOrigin bool, httpsToHTTP bool) {
+	o, err1 := url.Parse(originRaw)
+	t, err2 := url.Parse(targetRaw)
+	if err1 != nil || err2 != nil {
+		return false, false
+	}
+	oScheme := strings.ToLower(o.Scheme)
+	tScheme := strings.ToLower(t.Scheme)
+	if oScheme == "https" && tScheme == "http" {
+		return false, true
+	}
+	sameOrigin = oScheme == tScheme &&
+		strings.EqualFold(o.Hostname(), t.Hostname()) &&
+		effectivePort(o) == effectivePort(t)
+	return sameOrigin, false
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
 }
 
 func resolveURL(base, ref string) (string, error) {
@@ -447,9 +703,10 @@ func isHLSResponse(rawURL, contentType string) bool {
 	return false
 }
 
-func parseMasterVariant(baseURL, content string) (string, bool) {
+func parseMasterVariant(baseURL, content string) (string, bool, error) {
 	expectURI := false
 	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner.Buffer(make([]byte, 64*1024), 512*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -461,18 +718,30 @@ func parseMasterVariant(baseURL, content string) (string, bool) {
 		}
 		if expectURI && !strings.HasPrefix(line, "#") {
 			resolved, err := resolveURL(baseURL, line)
-			if err == nil {
-				return resolved, true
+			if err != nil {
+				return "", false, err
 			}
-			return "", false
+			return resolved, true, nil
 		}
 	}
-	return "", false
+	if err := scanner.Err(); err != nil {
+		return "", false, err
+	}
+	return "", false, nil
 }
 
-func parseMediaPlaylist(baseURL, content string) (segments []string, targetDuration time.Duration, endlist bool) {
+func parseMediaPlaylist(baseURL, content string) (segments []hlsSegment, mapURL string, targetDuration time.Duration, endlist bool, err error) {
 	targetDuration = 4 * time.Second
-	scanner := bufio.NewScanner(strings.NewReader(content))
+	var (
+		mediaSeq      int64
+		hasMediaSeq   bool
+		segIndex      int64
+		pendingRange  *hlsByteRange
+		lastRangeEnd  int64 = -1
+		scanner             = bufio.NewScanner(strings.NewReader(content))
+	)
+	scanner.Buffer(make([]byte, 64*1024), 512*1024)
+
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -480,8 +749,32 @@ func parseMediaPlaylist(baseURL, content string) (segments []string, targetDurat
 		}
 		if strings.HasPrefix(line, "#EXT-X-TARGETDURATION:") {
 			raw := strings.TrimPrefix(line, "#EXT-X-TARGETDURATION:")
-			if secs, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && secs > 0 {
+			if secs, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && secs > 0 {
 				targetDuration = time.Duration(secs) * time.Second
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:") {
+			raw := strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:")
+			if seq, convErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); convErr == nil && seq >= 0 {
+				mediaSeq = seq
+				hasMediaSeq = true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#EXT-X-MAP:") {
+			if uri := extractQuotedAttr(line, "URI"); uri != "" {
+				if resolved, resErr := resolveURL(baseURL, uri); resErr == nil {
+					mapURL = resolved
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#EXT-X-BYTERANGE:") {
+			spec := strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-BYTERANGE:"))
+			if br, ok := parseByteRange(spec, lastRangeEnd); ok {
+				pendingRange = br
+				lastRangeEnd = br.End
 			}
 			continue
 		}
@@ -492,16 +785,112 @@ func parseMediaPlaylist(baseURL, content string) (segments []string, targetDurat
 		if strings.HasPrefix(line, "#") {
 			continue
 		}
-		if resolved, err := resolveURL(baseURL, line); err == nil {
-			segments = append(segments, resolved)
+
+		resolved, resErr := resolveURL(baseURL, line)
+		if resErr != nil {
+			return nil, "", targetDuration, endlist, resErr
 		}
+
+		key := resolved
+		if hasMediaSeq {
+			key = fmt.Sprintf("seq:%d", mediaSeq+segIndex)
+		} else if pendingRange != nil {
+			key = fmt.Sprintf("%s#%d-%d", resolved, pendingRange.Start, pendingRange.End)
+		}
+
+		segments = append(segments, hlsSegment{
+			URL:       resolved,
+			Key:       key,
+			ByteRange: pendingRange,
+		})
+		pendingRange = nil
+		segIndex++
 	}
-	return segments, targetDuration, endlist
+	if scanErr := scanner.Err(); scanErr != nil {
+		return nil, "", targetDuration, endlist, scanErr
+	}
+	return segments, mapURL, targetDuration, endlist, nil
+}
+
+func parseByteRange(spec string, prevEnd int64) (*hlsByteRange, bool) {
+	lengthStr, offsetStr, hasOffset := strings.Cut(spec, "@")
+	length, err := strconv.ParseInt(strings.TrimSpace(lengthStr), 10, 64)
+	if err != nil || length <= 0 {
+		return nil, false
+	}
+	var start int64
+	if hasOffset {
+		s, err := strconv.ParseInt(strings.TrimSpace(offsetStr), 10, 64)
+		if err != nil || s < 0 {
+			return nil, false
+		}
+		start = s
+	} else {
+		start = prevEnd + 1
+	}
+	return &hlsByteRange{Start: start, End: start + length - 1}, true
+}
+
+func extractQuotedAttr(line, key string) string {
+	needle := key + "=\""
+	idx := strings.Index(line, needle)
+	if idx < 0 {
+		return ""
+	}
+	rest := line[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
+type boundedSet struct {
+	limit int
+	order []string
+	items map[string]struct{}
+}
+
+func newBoundedSet(limit int) *boundedSet {
+	return &boundedSet{
+		limit: limit,
+		order: make([]string, 0, limit),
+		items: make(map[string]struct{}, limit),
+	}
+}
+
+func (b *boundedSet) Has(key string) bool {
+	_, ok := b.items[key]
+	return ok
+}
+
+func (b *boundedSet) Add(key string) {
+	if _, ok := b.items[key]; ok {
+		return
+	}
+	if len(b.order) >= b.limit {
+		oldest := b.order[0]
+		delete(b.items, oldest)
+		copy(b.order, b.order[1:])
+		b.order[len(b.order)-1] = key
+	} else {
+		b.order = append(b.order, key)
+	}
+	b.items[key] = struct{}{}
 }
 
 func classifyErr(err error) string {
 	if err == nil {
 		return ""
+	}
+	if errors.Is(err, errPlaylistTooLarge) {
+		return "playlist_too_large"
+	}
+	if errors.Is(err, errEmptySegment) {
+		return "empty_segment"
+	}
+	if errors.Is(err, errTooManyRedirects) {
+		return "too_many_redirects"
 	}
 	msg := err.Error()
 	if strings.HasPrefix(msg, "http_") || msg == "too_many_redirects" {
@@ -517,10 +906,11 @@ func classifyErr(err error) string {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "timeout"
 	}
-	if strings.Contains(strings.ToLower(msg), "connection refused") {
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "connection refused") {
 		return "connection_refused"
 	}
-	if strings.Contains(strings.ToLower(msg), "reset by peer") {
+	if strings.Contains(lower, "reset by peer") {
 		return "connection_reset"
 	}
 	return "network_error"
